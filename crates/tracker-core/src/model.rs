@@ -93,6 +93,42 @@ pub enum ThrottleState {
     Throttling,
 }
 
+/// System-wide CPU load over one refresh interval.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct CpuUsage {
+    /// Busy share of the whole CPU, 0..=100: the weighted sum of the
+    /// logical processors (each weighted by the time it was observed), so
+    /// 100 means every core saturated and 50 half the total capacity in use,
+    /// whether that is all cores at 50% or half of them at 100%.
+    pub total_percent: f32,
+    /// Busy share of each logical processor, 0..=100.
+    pub per_core_percent: Vec<f32>,
+}
+
+impl CpuUsage {
+    /// [`total_percent`](Self::total_percent) as a whole number (tray text).
+    pub fn rounded_percent(&self) -> u32 {
+        self.total_percent.round().clamp(0.0, 100.0) as u32
+    }
+
+    pub fn logical_cores(&self) -> usize {
+        self.per_core_percent.len()
+    }
+
+    /// Load of the busiest logical processor.
+    pub fn busiest_core_percent(&self) -> Option<f32> {
+        self.per_core_percent.iter().copied().reduce(f32::max)
+    }
+
+    /// One line for tooltips and details, e.g. "16 logical cores, busiest 87%".
+    pub fn detail(&self) -> String {
+        match self.busiest_core_percent() {
+            Some(max) => format!("{} logical cores, busiest {max:.0}%", self.logical_cores()),
+            None => String::new(),
+        }
+    }
+}
+
 /// CPU thermal snapshot handed to the UI on every refresh tick.
 #[derive(Debug, Clone, Default)]
 pub struct ThermalStatus {
@@ -238,6 +274,15 @@ pub struct AppSettings {
     /// COLORREF (0x00BBGGRR) text color of the CPU tray icon.
     #[serde(default = "default_cpu_fg")]
     pub tray_icon_cpu_fg: u32,
+    /// Show the CPU usage (load percentage) icon in the tray.
+    #[serde(default = "default_true")]
+    pub tray_icon_cpu_usage_enabled: bool,
+    /// COLORREF (0x00BBGGRR) background of the CPU usage tray icon.
+    #[serde(default = "default_cpu_usage_bg")]
+    pub tray_icon_cpu_usage_bg: u32,
+    /// COLORREF (0x00BBGGRR) text color of the CPU usage tray icon.
+    #[serde(default = "default_cpu_usage_fg")]
+    pub tray_icon_cpu_usage_fg: u32,
     /// Font height in pixels for the tray icons' text. 0 = automatic
     /// (the text is sized to fit the icon).
     #[serde(default)]
@@ -267,6 +312,10 @@ pub const DEFAULT_TRAY_RAM_BG: u32 = TRAY_BG_COLOR;
 pub const DEFAULT_TRAY_RAM_FG: u32 = TRAY_TEXT_COLOR;
 pub const DEFAULT_TRAY_CPU_BG: u32 = TRAY_BG_COLOR;
 pub const DEFAULT_TRAY_CPU_FG: u32 = TRAY_TEXT_COLOR;
+// The CPU usage icon shows a percentage like the RAM one: a dark blue
+// background (#1f3a5f) tells the two apart at a glance.
+pub const DEFAULT_TRAY_CPU_USAGE_BG: u32 = 0x005F3A1F;
+pub const DEFAULT_TRAY_CPU_USAGE_FG: u32 = TRAY_TEXT_COLOR;
 
 /// Tray icon text font size: 0 = automatic (fit to the icon).
 pub const DEFAULT_TRAY_ICON_FONT_SIZE: u32 = 0;
@@ -285,6 +334,12 @@ fn default_cpu_bg() -> u32 {
 }
 fn default_cpu_fg() -> u32 {
     DEFAULT_TRAY_CPU_FG
+}
+fn default_cpu_usage_bg() -> u32 {
+    DEFAULT_TRAY_CPU_USAGE_BG
+}
+fn default_cpu_usage_fg() -> u32 {
+    DEFAULT_TRAY_CPU_USAGE_FG
 }
 fn default_font_weight() -> u32 {
     DEFAULT_TRAY_FONT_WEIGHT
@@ -305,6 +360,9 @@ impl Default for AppSettings {
             tray_icon_ram_fg: DEFAULT_TRAY_RAM_FG,
             tray_icon_cpu_bg: DEFAULT_TRAY_CPU_BG,
             tray_icon_cpu_fg: DEFAULT_TRAY_CPU_FG,
+            tray_icon_cpu_usage_enabled: true,
+            tray_icon_cpu_usage_bg: DEFAULT_TRAY_CPU_USAGE_BG,
+            tray_icon_cpu_usage_fg: DEFAULT_TRAY_CPU_USAGE_FG,
             tray_icon_font_size: DEFAULT_TRAY_ICON_FONT_SIZE,
             tray_icon_font_weight: DEFAULT_TRAY_FONT_WEIGHT,
             modern_ui: true,
@@ -330,7 +388,10 @@ pub fn parse_refresh_interval_seconds(input: &str, fallback: u64) -> u64 {
 
 #[cfg(test)]
 mod tests {
-    use super::{AppSettings, ThemePreference, parse_refresh_interval_seconds};
+    use super::{
+        AppSettings, CpuUsage, DEFAULT_TRAY_CPU_USAGE_BG, ThemePreference,
+        parse_refresh_interval_seconds,
+    };
 
     #[test]
     fn theme_wire_values_roundtrip() {
@@ -383,5 +444,22 @@ mod tests {
         assert!(!settings.tray_icon_thermal_red);
         assert_eq!(settings.theme, ThemePreference::Auto);
         assert_eq!(settings.refresh_interval_seconds, 5);
+        // The CPU usage icon came later: on by default, with its own color.
+        assert!(settings.tray_icon_cpu_usage_enabled);
+        assert_eq!(settings.tray_icon_cpu_usage_bg, DEFAULT_TRAY_CPU_USAGE_BG);
+    }
+
+    #[test]
+    fn cpu_usage_helpers() {
+        let usage = CpuUsage {
+            total_percent: 37.6,
+            per_core_percent: vec![10.0, 87.4, 15.0, 38.0],
+        };
+        assert_eq!(usage.rounded_percent(), 38);
+        assert_eq!(usage.logical_cores(), 4);
+        assert_eq!(usage.busiest_core_percent(), Some(87.4));
+        assert_eq!(usage.detail(), "4 logical cores, busiest 87%");
+        assert_eq!(CpuUsage::default().busiest_core_percent(), None);
+        assert_eq!(CpuUsage::default().detail(), "");
     }
 }

@@ -1,6 +1,7 @@
 #![allow(unsafe_op_in_unsafe_fn)]
 
 use std::mem;
+use std::time::Duration;
 
 use windows_sys::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, POINT, WPARAM};
 use windows_sys::Win32::Graphics::Gdi::HDC;
@@ -14,31 +15,32 @@ use windows_sys::Win32::UI::HiDpi::{
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     BN_CLICKED, CREATESTRUCTW, DefWindowProcW, DestroyWindow, DispatchMessageW, EN_CHANGE,
-    GWLP_USERDATA, GetCursorPos, GetDlgCtrlID, GetMessageW, KillTimer, MB_ICONERROR, MB_OK, MSG,
-    MessageBoxW, PostQuitMessage, SetTimer, SetWindowLongPtrW, TranslateMessage, WM_APP, WM_CLOSE,
+    GWLP_USERDATA, GetCursorPos, GetDlgCtrlID, GetMessageW, MB_ICONERROR, MB_OK, MSG, MessageBoxW,
+    PostMessageW, PostQuitMessage, SetWindowLongPtrW, TranslateMessage, WM_APP, WM_CLOSE,
     WM_COMMAND, WM_CREATE, WM_CTLCOLORBTN, WM_CTLCOLORSTATIC, WM_DESTROY, WM_LBUTTONDBLCLK,
-    WM_NOTIFY, WM_RBUTTONUP, WM_SIZE, WM_TIMER,
+    WM_NOTIFY, WM_RBUTTONUP, WM_SIZE,
 };
 
 use crate::settings_window::{open_settings, register_settings_window_class};
 use crate::style;
 use crate::window::{
-    IDC_HEADER_CPU_TEMP, IDC_HEADER_CPU_THROTTLE, IDC_HEADER_RAM, IDC_PROCESS_LIST, IDC_SEARCH,
-    IDC_SETTINGS_BUTTON, IDC_SORT_MEMORY, IDC_SORT_NAME, IDC_TERMINATE_PROCESS, create_controls,
-    create_main_window, get_control_text, hide_main_window, register_main_window_class,
-    selected_process_row, set_label_text, set_virtual_item_count, show_main_window, wide,
+    IDC_HEADER_CPU_LOAD, IDC_HEADER_CPU_TEMP, IDC_HEADER_CPU_THROTTLE, IDC_HEADER_RAM,
+    IDC_PROCESS_LIST, IDC_SEARCH, IDC_SETTINGS_BUTTON, IDC_SORT_MEMORY, IDC_SORT_NAME,
+    IDC_TERMINATE_PROCESS, create_controls, create_main_window, get_control_text, hide_main_window,
+    register_main_window_class, selected_process_row, set_label_text, set_virtual_item_count,
+    show_main_window, wide,
 };
 use tracker_core::error::{AppError, AppResult};
 use tracker_core::model::{AppSettings, DisplayRow, SortColumn};
 use tracker_core::process_list::{ProcessList, mib};
-use tracker_platform::monitor::cpu::CpuThrottleMonitor;
-use tracker_platform::monitor::memory::total_memory_status;
-use tracker_platform::monitor::processes::{snapshot_processes, terminate_process};
+use tracker_platform::monitor::processes::terminate_process;
+use tracker_platform::sampler::{Sampler, Snapshot};
 use tracker_platform::startup::Startup;
-use tracker_platform::tray::{TrayIcons, WM_TRAYICON};
+use tracker_platform::tray::{TrayIcons, TrayReadings, WM_TRAYICON};
 use tracker_platform::tray_menu::{CMD_EXIT_APP, CMD_OPEN_WINDOW, show_tray_context_menu};
 
-const TIMER_REFRESH_ID: usize = 1;
+/// Posted by the sampler thread with a boxed [`Snapshot`] in `lParam`.
+const WM_APP_SNAPSHOT: u32 = WM_APP + 11;
 /// Posted to the main window to quit (e.g. after restarting into the other
 /// interface): same path as "Exit" in the tray menu.
 pub(crate) const WM_APP_EXIT: u32 = WM_APP + 10;
@@ -58,8 +60,11 @@ fn use_system_dpi_scaling() {
 pub(crate) struct AppState {
     pub(crate) settings: AppSettings,
     processes: ProcessList,
-    pub(crate) current_ram_percent: u32,
-    pub(crate) cpu_monitor: CpuThrottleMonitor,
+    /// Latest readings: header labels, tray icons and settings previews.
+    pub(crate) readings: TrayReadings,
+    /// Background sampling (one tokio task per reading); started with the
+    /// window, it posts a [`WM_APP_SNAPSHOT`] every refresh interval.
+    sampler: Option<Sampler>,
     tray: TrayIcons,
     pub(crate) settings_window: HWND,
     /// The GPUI interface is compiled in: settings offer to switch to it.
@@ -72,10 +77,8 @@ impl AppState {
         Self {
             settings,
             processes: ProcessList::new(),
-            current_ram_percent: 0,
-            cpu_monitor: CpuThrottleMonitor::new(),
-            // Same color as the window background: used as the background
-            // brush when painting the red throttling label.
+            readings: TrayReadings::default(),
+            sampler: None,
             tray: TrayIcons::default(),
             settings_window: std::ptr::null_mut(),
             can_switch_ui,
@@ -148,16 +151,25 @@ unsafe extern "system" fn wnd_proc(
             style::apply_window(hwnd);
 
             if let Some(state) = get_state_mut(hwnd) {
-                let _ = SetTimer(
-                    hwnd,
-                    TIMER_REFRESH_ID,
-                    (state.settings.refresh_interval_seconds * 1000) as u32,
-                    None,
-                );
-
-                refresh_ui_data(hwnd, state);
+                // The window handle crosses threads as an integer.
+                let target = hwnd as isize;
+                state.sampler = Some(Sampler::start(
+                    Duration::from_secs(state.settings.refresh_interval_seconds),
+                    true,
+                    move |snapshot| post_snapshot(target as HWND, snapshot),
+                ));
             }
 
+            0
+        }
+        WM_APP_SNAPSHOT => {
+            let snapshot = lparam as *mut Snapshot;
+            if !snapshot.is_null() {
+                let snapshot = *Box::from_raw(snapshot);
+                if let Some(state) = get_state_mut(hwnd) {
+                    apply_snapshot(hwnd, state, snapshot);
+                }
+            }
             0
         }
         WM_NOTIFY => {
@@ -234,14 +246,6 @@ unsafe extern "system" fn wnd_proc(
 
             0
         }
-        WM_TIMER => {
-            if wparam == TIMER_REFRESH_ID
-                && let Some(state) = get_state_mut(hwnd)
-            {
-                refresh_ui_data(hwnd, state);
-            }
-            0
-        }
         WM_SIZE => {
             // Hide-to-tray on minimize.
             if wparam as u32 == windows_sys::Win32::UI::WindowsAndMessaging::SIZE_MINIMIZED {
@@ -277,12 +281,12 @@ unsafe extern "system" fn wnd_proc(
             0
         }
         WM_DESTROY => {
-            let _ = KillTimer(hwnd, TIMER_REFRESH_ID);
-
             let state_ptr =
                 windows_sys::Win32::UI::WindowsAndMessaging::GetWindowLongPtrW(hwnd, GWLP_USERDATA)
                     as *mut AppState;
             if !state_ptr.is_null() {
+                // Stop sampling first: joins the thread, no more snapshots.
+                (*state_ptr).sampler = None;
                 (*state_ptr).tray.remove_all(hwnd);
                 let _ = Box::from_raw(state_ptr);
                 let _ = SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
@@ -343,52 +347,63 @@ fn get_state_mut(hwnd: HWND) -> Option<&'static mut AppState> {
     }
 }
 
-fn refresh_ui_data(hwnd: HWND, state: &mut AppState) {
-    // The MSRs are sampled by a background thread: this only collects what
-    // it latched since the previous tick.
-    let thermal = state.cpu_monitor.refresh();
+/// Hands a snapshot from the sampler thread to the UI thread. Dropped
+/// when the window is already gone.
+fn post_snapshot(hwnd: HWND, snapshot: Snapshot) {
+    let boxed = Box::into_raw(Box::new(snapshot));
+    if unsafe { PostMessageW(hwnd, WM_APP_SNAPSHOT, 0, boxed as LPARAM) } == 0 {
+        drop(unsafe { Box::from_raw(boxed) });
+    }
+}
+
+/// Shows a refresh tick's readings: header labels, tray icons, process list.
+fn apply_snapshot(hwnd: HWND, state: &mut AppState, snapshot: Snapshot) {
     // Name the reason (e.g. "PROCHOT"): which bit fired matters to tell a
-    // hot CPU from a platform signal.
-    let throttle_label = if thermal.is_throttling() {
-        let mut reasons = thermal.reasons;
+    // hot CPU from a platform signal. A single throttled core (or the
+    // package, or PROCHOT) since the previous tick lights up the warning.
+    let throttle_label = if snapshot.thermal.is_throttling() {
+        let mut reasons = snapshot.thermal.reasons;
         reasons.power_limit = false;
         reasons.describe()
     } else {
         String::new()
     };
-    let ram_status = total_memory_status().ok();
+    set_label_text(hwnd, IDC_HEADER_CPU_THROTTLE, &throttle_label);
 
     // Average core temperature: only available on the MSR (driver) path.
-    let cpu_temp = state.cpu_monitor.status().avg_temp_c;
-    let cpu_temp_label = match cpu_temp {
-        Some(t) => format!("CPU avg: {:.0} °C", t),
+    let cpu_temp_label = match snapshot.thermal.avg_temp_c {
+        Some(t) => format!("CPU avg: {t:.0} °C"),
         None => "CPU avg: n/a".to_string(),
     };
     set_label_text(hwnd, IDC_HEADER_CPU_TEMP, &cpu_temp_label);
 
-    // A single throttled core (or the package, or PROCHOT) since the
-    // previous tick is enough to light up the warning.
-    set_label_text(hwnd, IDC_HEADER_CPU_THROTTLE, &throttle_label);
+    let cpu_load_label = match &snapshot.cpu_usage {
+        Some(usage) => format!("CPU load: {}%", usage.rounded_percent()),
+        None => "CPU load: n/a".to_string(),
+    };
+    set_label_text(hwnd, IDC_HEADER_CPU_LOAD, &cpu_load_label);
 
-    let memory = if let Some((ram_percent, total, available)) = ram_status {
-        state.current_ram_percent = ram_percent;
-
+    // A failed memory reading comes as zeros: keep the last good value.
+    let memory_ok = snapshot.total_ram_bytes > 0;
+    if memory_ok {
+        state.readings.ram_percent = snapshot.ram_percent;
         set_label_text(
             hwnd,
             IDC_HEADER_RAM,
-            &format!("RAM used: {}%", state.current_ram_percent),
+            &format!("RAM used: {}%", snapshot.ram_percent),
         );
-        Some((total, total.saturating_sub(available)))
-    } else {
-        None
-    };
+    }
+    state.readings.thermal = snapshot.thermal;
+    state.readings.cpu_usage = snapshot.cpu_usage;
 
     refresh_tray_icons(hwnd, state);
 
-    if let Some((total, in_use)) = memory {
-        state
-            .processes
-            .set_snapshot(snapshot_processes(total), total, in_use);
+    if memory_ok && let Some(processes) = snapshot.processes {
+        state.processes.set_snapshot(
+            processes,
+            snapshot.total_ram_bytes,
+            snapshot.ram_in_use_bytes,
+        );
         render_rows(hwnd, state);
     }
 }
@@ -399,19 +414,13 @@ fn render_rows(hwnd: HWND, state: &AppState) {
 
 /// Rebuilds the tray icons from the current settings and readings.
 pub(crate) fn refresh_tray_icons(hwnd: HWND, state: &mut AppState) {
-    state.tray.apply(
-        hwnd,
-        &state.settings,
-        state.current_ram_percent,
-        state.cpu_monitor.status(),
-    );
+    state.tray.apply(hwnd, &state.settings, &state.readings);
 }
 
-/// Restarts the main refresh timer with the given interval (seconds).
-pub(crate) fn restart_refresh_timer(hwnd: HWND, seconds: u64) {
-    unsafe {
-        let _ = KillTimer(hwnd, TIMER_REFRESH_ID);
-        let _ = SetTimer(hwnd, TIMER_REFRESH_ID, (seconds * 1000) as u32, None);
+/// Applies a new refresh interval (seconds) to the sampler.
+pub(crate) fn set_refresh_interval(state: &AppState, seconds: u64) {
+    if let Some(sampler) = &state.sampler {
+        sampler.set_interval(Duration::from_secs(seconds));
     }
 }
 
@@ -504,5 +513,7 @@ fn terminate_selected_process(hwnd: HWND) {
         return;
     }
 
-    refresh_ui_data(hwnd, state);
+    if let Some(sampler) = &state.sampler {
+        sampler.refresh_now();
+    }
 }

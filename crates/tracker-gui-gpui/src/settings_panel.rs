@@ -15,11 +15,12 @@ use gpui_kit::{
     Render, RenderImage, SharedString, Styled, Subscription, Window, div, img, px, rgb,
 };
 use tracker_core::model::{
-    AppSettings, DEFAULT_TRAY_CPU_BG, DEFAULT_TRAY_CPU_FG, DEFAULT_TRAY_FONT_WEIGHT,
-    DEFAULT_TRAY_ICON_FONT_SIZE, DEFAULT_TRAY_RAM_BG, DEFAULT_TRAY_RAM_FG, ThemePreference,
+    AppSettings, CpuUsage, DEFAULT_TRAY_CPU_BG, DEFAULT_TRAY_CPU_FG, DEFAULT_TRAY_CPU_USAGE_BG,
+    DEFAULT_TRAY_CPU_USAGE_FG, DEFAULT_TRAY_FONT_WEIGHT, DEFAULT_TRAY_ICON_FONT_SIZE,
+    DEFAULT_TRAY_RAM_BG, DEFAULT_TRAY_RAM_FG, ThemePreference,
 };
 use tracker_platform::restart::switch_prompt;
-use tracker_platform::tray::{IconPixels, cpu_icon_pixels, ram_icon_pixels};
+use tracker_platform::tray::{IconPixels, cpu_icon_pixels, cpu_usage_icon_pixels, ram_icon_pixels};
 
 use crate::model::AppModel;
 
@@ -35,13 +36,31 @@ pub enum SettingsPanelEvent {
     Message(String),
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 enum Swatch {
     RamBg,
     RamFg,
     CpuBg,
     CpuFg,
+    CpuUsageBg,
+    CpuUsageFg,
 }
+
+impl Swatch {
+    const ALL: [Self; 6] = [
+        Self::RamBg,
+        Self::RamFg,
+        Self::CpuBg,
+        Self::CpuFg,
+        Self::CpuUsageBg,
+        Self::CpuUsageFg,
+    ];
+}
+
+/// Index of each icon in [`SettingsPanel::previews`].
+const PREVIEW_RAM: usize = 0;
+const PREVIEW_CPU: usize = 1;
+const PREVIEW_CPU_USAGE: usize = 2;
 
 pub struct SettingsPanel {
     model: Entity<AppModel>,
@@ -50,7 +69,8 @@ pub struct SettingsPanel {
     colors: Vec<(Swatch, Entity<ColorPickerState>)>,
     font_size: Entity<SelectState<Vec<SharedString>>>,
     font_weight: Entity<SelectState<Vec<SharedString>>>,
-    previews: Option<(Arc<RenderImage>, Arc<RenderImage>)>,
+    /// RAM, CPU temperature and CPU usage icons, as the tray draws them.
+    previews: Vec<Arc<RenderImage>>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -107,7 +127,7 @@ impl SettingsPanel {
         ));
 
         let mut colors = Vec::new();
-        for swatch in [Swatch::RamBg, Swatch::RamFg, Swatch::CpuBg, Swatch::CpuFg] {
+        for swatch in Swatch::ALL {
             let initial = colorref_to_hsla(swatch_value(&settings, swatch));
             let picker = cx.new(|cx| ColorPickerState::new(window, cx).default_value(initial));
             subscriptions.push(cx.subscribe_in(
@@ -182,7 +202,7 @@ impl SettingsPanel {
             colors,
             font_size,
             font_weight,
-            previews: None,
+            previews: Vec::new(),
             _subscriptions: subscriptions,
         };
         panel.refresh_previews(window, cx);
@@ -243,6 +263,9 @@ impl SettingsPanel {
             s.tray_icon_ram_fg = DEFAULT_TRAY_RAM_FG;
             s.tray_icon_cpu_bg = DEFAULT_TRAY_CPU_BG;
             s.tray_icon_cpu_fg = DEFAULT_TRAY_CPU_FG;
+            s.tray_icon_cpu_usage_enabled = defaults.tray_icon_cpu_usage_enabled;
+            s.tray_icon_cpu_usage_bg = DEFAULT_TRAY_CPU_USAGE_BG;
+            s.tray_icon_cpu_usage_fg = DEFAULT_TRAY_CPU_USAGE_FG;
             s.tray_icon_font_size = DEFAULT_TRAY_ICON_FONT_SIZE;
             s.tray_icon_font_weight = DEFAULT_TRAY_FONT_WEIGHT;
             s.tray_icon_thermal_red = defaults.tray_icon_thermal_red;
@@ -266,34 +289,55 @@ impl SettingsPanel {
         });
     }
 
-    /// Re-renders the two icon previews with the GDI tray renderer, so they
+    /// Re-renders the icon previews with the GDI tray renderer, so they
     /// match the real tray pixel for pixel.
     fn refresh_previews(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let model = self.model.read(cx);
         let temp = model.thermal.avg_temp_c.map(|t| t as u32);
-        let ram = ram_icon_pixels(model.ram_percent, &model.settings).map(render_image);
-        let cpu = cpu_icon_pixels(temp, &model.settings).map(render_image);
-        let new = ram.zip(cpu);
-        if let Some((old_ram, old_cpu)) = std::mem::replace(&mut self.previews, new) {
-            let _ = window.drop_image(old_ram);
-            let _ = window.drop_image(old_cpu);
+        let load = model.cpu_usage.as_ref().map(CpuUsage::rounded_percent);
+        let new = [
+            ram_icon_pixels(model.ram_percent, &model.settings),
+            cpu_icon_pixels(temp, &model.settings),
+            cpu_usage_icon_pixels(load, &model.settings),
+        ]
+        .into_iter()
+        .map(|pixels| pixels.map(render_image))
+        .collect::<Option<Vec<_>>>()
+        .unwrap_or_default();
+        for old in std::mem::replace(&mut self.previews, new) {
+            let _ = window.drop_image(old);
         }
     }
 
     fn color_picker(&self, swatch: Swatch) -> AnyElement {
         self.colors
             .iter()
-            .find(|(s, _)| {
-                matches!(
-                    (s, swatch),
-                    (Swatch::RamBg, Swatch::RamBg)
-                        | (Swatch::RamFg, Swatch::RamFg)
-                        | (Swatch::CpuBg, Swatch::CpuBg)
-                        | (Swatch::CpuFg, Swatch::CpuFg)
-                )
-            })
+            .find(|(s, _)| *s == swatch)
             .map(|(_, picker)| ColorPicker::new(picker).small().into_any_element())
             .unwrap_or_else(|| div().into_any_element())
+    }
+
+    /// One tray icon: preview, enable switch, background and text colors.
+    fn icon_row(
+        &self,
+        label: &'static str,
+        switch: impl IntoElement,
+        preview: AnyElement,
+        (bg, fg): (Swatch, Swatch),
+        cx: &App,
+    ) -> impl IntoElement {
+        h_flex().gap_3().py_2().child(preview).child(
+            v_flex().flex_1().gap_1().child(row(label, switch)).child(
+                h_flex()
+                    .gap_2()
+                    .text_xs()
+                    .text_color(cx.theme().muted_foreground)
+                    .child("Background")
+                    .child(self.color_picker(bg))
+                    .child("Text")
+                    .child(self.color_picker(fg)),
+            ),
+        )
     }
 }
 
@@ -332,10 +376,7 @@ impl Render for SettingsPanel {
             Some(image) => img(image).size(px(32.)).rounded(px(4.)).into_any_element(),
             None => div().size(px(32.)).into_any_element(),
         };
-        let (ram_preview, cpu_preview) = match &self.previews {
-            Some((ram, cpu)) => (Some(ram.clone()), Some(cpu.clone())),
-            None => (None, None),
-        };
+        let preview_at = |index: usize| preview(self.previews.get(index).cloned());
 
         v_flex()
             .size_full()
@@ -422,56 +463,35 @@ impl Render for SettingsPanel {
                             s.tray_icon_thermal_red = v
                         }),
                     ))
-                    .child(
-                        h_flex().gap_3().py_2().child(preview(ram_preview)).child(
-                            v_flex()
-                                .flex_1()
-                                .gap_1()
-                                .child(row(
-                                    "RAM icon",
-                                    switch(
-                                        "ram-enabled",
-                                        settings.tray_icon_ram_enabled,
-                                        |s, v| s.tray_icon_ram_enabled = v,
-                                    ),
-                                ))
-                                .child(
-                                    h_flex()
-                                        .gap_2()
-                                        .text_xs()
-                                        .text_color(theme.muted_foreground)
-                                        .child("Background")
-                                        .child(self.color_picker(Swatch::RamBg))
-                                        .child("Text")
-                                        .child(self.color_picker(Swatch::RamFg)),
-                                ),
+                    .child(self.icon_row(
+                        "RAM icon",
+                        switch("ram-enabled", settings.tray_icon_ram_enabled, |s, v| {
+                            s.tray_icon_ram_enabled = v
+                        }),
+                        preview_at(PREVIEW_RAM),
+                        (Swatch::RamBg, Swatch::RamFg),
+                        cx,
+                    ))
+                    .child(self.icon_row(
+                        "CPU temperature icon",
+                        switch("cpu-enabled", settings.tray_icon_cpu_enabled, |s, v| {
+                            s.tray_icon_cpu_enabled = v
+                        }),
+                        preview_at(PREVIEW_CPU),
+                        (Swatch::CpuBg, Swatch::CpuFg),
+                        cx,
+                    ))
+                    .child(self.icon_row(
+                        "CPU usage icon",
+                        switch(
+                            "cpu-usage-enabled",
+                            settings.tray_icon_cpu_usage_enabled,
+                            |s, v| s.tray_icon_cpu_usage_enabled = v,
                         ),
-                    )
-                    .child(
-                        h_flex().gap_3().py_2().child(preview(cpu_preview)).child(
-                            v_flex()
-                                .flex_1()
-                                .gap_1()
-                                .child(row(
-                                    "CPU icon",
-                                    switch(
-                                        "cpu-enabled",
-                                        settings.tray_icon_cpu_enabled,
-                                        |s, v| s.tray_icon_cpu_enabled = v,
-                                    ),
-                                ))
-                                .child(
-                                    h_flex()
-                                        .gap_2()
-                                        .text_xs()
-                                        .text_color(theme.muted_foreground)
-                                        .child("Background")
-                                        .child(self.color_picker(Swatch::CpuBg))
-                                        .child("Text")
-                                        .child(self.color_picker(Swatch::CpuFg)),
-                                ),
-                        ),
-                    )
+                        preview_at(PREVIEW_CPU_USAGE),
+                        (Swatch::CpuUsageBg, Swatch::CpuUsageFg),
+                        cx,
+                    ))
                     .child(row(
                         "Font size",
                         div()
@@ -513,6 +533,8 @@ fn swatch_value(settings: &AppSettings, swatch: Swatch) -> u32 {
         Swatch::RamFg => settings.tray_icon_ram_fg,
         Swatch::CpuBg => settings.tray_icon_cpu_bg,
         Swatch::CpuFg => settings.tray_icon_cpu_fg,
+        Swatch::CpuUsageBg => settings.tray_icon_cpu_usage_bg,
+        Swatch::CpuUsageFg => settings.tray_icon_cpu_usage_fg,
     }
 }
 
@@ -522,6 +544,8 @@ fn set_swatch(settings: &mut AppSettings, swatch: Swatch, color: u32) {
         Swatch::RamFg => settings.tray_icon_ram_fg = color,
         Swatch::CpuBg => settings.tray_icon_cpu_bg = color,
         Swatch::CpuFg => settings.tray_icon_cpu_fg = color,
+        Swatch::CpuUsageBg => settings.tray_icon_cpu_usage_bg = color,
+        Swatch::CpuUsageFg => settings.tray_icon_cpu_usage_fg = color,
     }
 }
 

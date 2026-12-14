@@ -1,4 +1,5 @@
-//! Main window: custom title bar, header cards (RAM, CPU, throttling),
+//! Main window: custom title bar, header cards (RAM, CPU load, CPU
+//! temperature, throttling),
 //! toolbar (search, terminate, settings) and the process table, with the
 //! settings panel sliding in from the right.
 
@@ -279,6 +280,29 @@ impl MainView {
             cx,
         );
 
+        let (load_value, load_bar) = match &model.cpu_usage {
+            Some(usage) => (
+                format!("{}%", usage.rounded_percent()),
+                Some((
+                    usage.total_percent / 100.0,
+                    level_color(usage.total_percent, 75.0, 90.0, cx),
+                )),
+            ),
+            None => ("n/a".to_string(), None),
+        };
+        let load = card(
+            "CPU load",
+            load_value,
+            model
+                .cpu_usage
+                .as_ref()
+                .map(|usage| usage.detail())
+                .unwrap_or_default(),
+            load_bar,
+            None,
+            cx,
+        );
+
         let thermal = &model.thermal;
         let (cpu_value, cpu_color) = match thermal.avg_temp_c {
             Some(t) => (
@@ -295,7 +319,7 @@ impl MainView {
             cpu_detail.push(format!("{:.2} GHz", mhz as f64 / 1000.0));
         }
         let cpu = card(
-            "CPU average",
+            "CPU temperature",
             cpu_value,
             cpu_detail.join(" · "),
             None,
@@ -329,6 +353,7 @@ impl MainView {
             .px_4()
             .pt_4()
             .child(ram)
+            .child(load)
             .child(cpu)
             .child(throttle)
     }

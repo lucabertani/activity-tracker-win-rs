@@ -6,13 +6,14 @@ use std::time::Duration;
 
 use gpui_kit::base::async_util::{Sender, unbounded};
 use gpui_kit::{App, AppContext, Context, Entity};
-use tracker_core::model::{AppSettings, ThermalStatus};
+use tracker_core::model::{AppSettings, CpuUsage, ThermalStatus};
 use tracker_core::process_list::ProcessList;
 use tracker_platform::monitor::processes::terminate_process;
 use tracker_platform::restart::relaunch;
 use tracker_platform::sampler::{Sampler, Snapshot};
 use tracker_platform::settings::autostart::set_autostart;
 use tracker_platform::settings::store::save_settings;
+use tracker_platform::tray::TrayReadings;
 use tracker_platform::tray_host::{TrayEvent, TrayHost};
 
 /// Messages from the background threads to the UI thread.
@@ -33,6 +34,8 @@ pub struct AppModel {
     pub processes: ProcessList,
     pub ram_percent: u32,
     pub thermal: ThermalStatus,
+    /// CPU load over the last refresh interval.
+    pub cpu_usage: Option<CpuUsage>,
     /// A snapshot arrived at least once.
     pub has_data: bool,
     /// The classic interface is compiled in: settings offer to switch.
@@ -61,6 +64,7 @@ impl AppModel {
             processes: ProcessList::new(),
             ram_percent: 0,
             thermal: ThermalStatus::default(),
+            cpu_usage: None,
             has_data: false,
             can_switch_ui,
         });
@@ -86,6 +90,7 @@ impl AppModel {
             Incoming::Snapshot(snapshot) => {
                 self.ram_percent = snapshot.ram_percent;
                 self.thermal = snapshot.thermal;
+                self.cpu_usage = snapshot.cpu_usage;
                 if let Some(processes) = snapshot.processes {
                     self.processes.set_snapshot(
                         processes,
@@ -199,7 +204,12 @@ impl AppModel {
 
     fn update_tray(&self) {
         if let Some(tray) = &self.tray {
-            tray.update(&self.settings, self.ram_percent, &self.thermal);
+            let readings = TrayReadings {
+                ram_percent: self.ram_percent,
+                cpu_usage: self.cpu_usage.clone(),
+                thermal: self.thermal.clone(),
+            };
+            tray.update(&self.settings, &readings);
         }
     }
 }

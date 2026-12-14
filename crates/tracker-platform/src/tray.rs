@@ -17,7 +17,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     SM_CXSMICON, SM_CYSMICON,
 };
 
-use crate::model::{AppSettings, DEFAULT_TRAY_FONT_WEIGHT, ThermalStatus};
+use crate::model::{AppSettings, CpuUsage, DEFAULT_TRAY_FONT_WEIGHT, ThermalStatus};
 
 #[allow(clippy::upper_case_acronyms)]
 type HICON = windows_sys::Win32::UI::WindowsAndMessaging::HICON;
@@ -25,8 +25,9 @@ pub use crate::model::{TRAY_BG_COLOR, TRAY_TEXT_COLOR};
 
 pub const TRAY_UID_RAM: u32 = 1;
 pub const TRAY_UID_CPU: u32 = 2;
-/// Shown only while both the RAM and CPU icons are disabled.
+/// Shown only while every other icon is disabled.
 pub const TRAY_UID_FALLBACK: u32 = 3;
+pub const TRAY_UID_CPU_USAGE: u32 = 4;
 pub const WM_TRAYICON: u32 = 0x0400 + 1;
 
 // COLORREF format is 0x00BBGGRR.
@@ -181,7 +182,21 @@ pub fn build_cpu_icon(
     build_text_icon(&text, bg, fg, font_size, weight)
 }
 
-/// Fallback tray icon shown when both the RAM and CPU icons are disabled:
+/// CPU usage tray icon: total load percentage (e.g. `37`), or `--` while
+/// it cannot be read. `font_size` 0 = automatic.
+pub fn build_cpu_usage_icon(
+    percent: Option<u32>,
+    red: bool,
+    bg: u32,
+    fg: u32,
+    font_size: u32,
+    weight: u32,
+) -> windows_sys::Win32::UI::WindowsAndMessaging::HICON {
+    let (text, bg) = cpu_usage_icon_face(percent, red, bg);
+    build_text_icon(&text, bg, fg, font_size, weight)
+}
+
+/// Fallback tray icon shown when every other icon is disabled:
 /// a plain "AT" (Activity Tracker) badge, so the app is still visibly
 /// running in the background.
 pub fn build_fallback_icon(weight: u32) -> windows_sys::Win32::UI::WindowsAndMessaging::HICON {
@@ -452,6 +467,13 @@ fn cpu_icon_face(temp_celsius: Option<u32>, red: bool, bg: u32) -> (String, u32)
     (text, if red { TRAY_BG_RED } else { bg })
 }
 
+/// Text and background of the CPU usage icon: the load, or `--` without a
+/// reading.
+fn cpu_usage_icon_face(percent: Option<u32>, red: bool, bg: u32) -> (String, u32) {
+    let text = percent.map_or_else(|| "--".to_string(), |p| p.min(100).to_string());
+    (text, if red { TRAY_BG_RED } else { bg })
+}
+
 /// Pixels of the RAM icon as configured in `settings` (settings preview).
 pub fn ram_icon_pixels(percent: u32, settings: &AppSettings) -> Option<IconPixels> {
     let (text, bg) = ram_icon_face(percent, false, settings.tray_icon_ram_bg);
@@ -476,11 +498,57 @@ pub fn cpu_icon_pixels(temp_celsius: Option<u32>, settings: &AppSettings) -> Opt
     )
 }
 
-/// The three tray icons (RAM, CPU, fallback "AT") of one window, kept in
-/// sync with the settings and the latest readings.
+/// Pixels of the CPU usage icon as configured in `settings` (settings
+/// preview).
+pub fn cpu_usage_icon_pixels(percent: Option<u32>, settings: &AppSettings) -> Option<IconPixels> {
+    let (text, bg) = cpu_usage_icon_face(percent, false, settings.tray_icon_cpu_usage_bg);
+    render_text_pixels(
+        &text,
+        bg,
+        settings.tray_icon_cpu_usage_fg,
+        settings.tray_icon_font_size,
+        settings.tray_icon_font_weight,
+    )
+}
+
+/// The latest readings the tray icons show.
+#[derive(Debug, Clone, Default)]
+pub struct TrayReadings {
+    pub ram_percent: u32,
+    pub cpu_usage: Option<CpuUsage>,
+    pub thermal: ThermalStatus,
+}
+
+/// The icon that turns red while thermal throttling.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RedIcon {
+    CpuTemp,
+    CpuUsage,
+    Ram,
+}
+
+/// Only one icon lights up: the CPU temperature one when shown, otherwise
+/// the CPU usage one, otherwise the RAM one.
+fn red_icon(settings: &AppSettings, throttling: bool) -> Option<RedIcon> {
+    if !settings.tray_icon_thermal_red || !throttling {
+        None
+    } else if settings.tray_icon_cpu_enabled {
+        Some(RedIcon::CpuTemp)
+    } else if settings.tray_icon_cpu_usage_enabled {
+        Some(RedIcon::CpuUsage)
+    } else if settings.tray_icon_ram_enabled {
+        Some(RedIcon::Ram)
+    } else {
+        None
+    }
+}
+
+/// The tray icons (RAM, CPU temperature, CPU usage, fallback "AT") of one
+/// window, kept in sync with the settings and the latest readings.
 pub struct TrayIcons {
     ram: HICON,
     cpu: HICON,
+    cpu_usage: HICON,
     fallback: HICON,
 }
 
@@ -489,6 +557,7 @@ impl Default for TrayIcons {
         Self {
             ram: std::ptr::null_mut(),
             cpu: std::ptr::null_mut(),
+            cpu_usage: std::ptr::null_mut(),
             fallback: std::ptr::null_mut(),
         }
     }
@@ -496,20 +565,15 @@ impl Default for TrayIcons {
 
 impl TrayIcons {
     /// Adds, updates or removes each icon according to its enable flag,
-    /// redrawn with the configured colors (red background on the CPU icon,
-    /// or on the RAM icon when the CPU one is off, while thermal
-    /// throttling and the option is on).
-    pub fn apply(
-        &mut self,
-        hwnd: HWND,
-        settings: &AppSettings,
-        ram_percent: u32,
-        thermal: &ThermalStatus,
-    ) {
-        let red = settings.tray_icon_thermal_red && thermal.is_throttling();
-        // Only one icon lights up: the CPU one when shown, otherwise the RAM one.
-        let cpu_red = red && settings.tray_icon_cpu_enabled;
-        let ram_red = red && !settings.tray_icon_cpu_enabled;
+    /// redrawn with the configured colors (red background on one of them
+    /// while thermal throttling and the option is on, see [`red_icon`]).
+    pub fn apply(&mut self, hwnd: HWND, settings: &AppSettings, readings: &TrayReadings) {
+        let ram_percent = readings.ram_percent;
+        let thermal = &readings.thermal;
+        let red = red_icon(settings, thermal.is_throttling());
+        let cpu_red = red == Some(RedIcon::CpuTemp);
+        let usage_red = red == Some(RedIcon::CpuUsage);
+        let ram_red = red == Some(RedIcon::Ram);
 
         let ram_tip = format!("RAM {ram_percent}%");
         apply_tray_icon(
@@ -553,9 +617,35 @@ impl TrayIcons {
             &cpu_tip,
         );
 
-        // With both icons off the tray would go silent: keep a plain "AT" badge
-        // so the app is still visibly running in the background.
-        let show_fallback = !settings.tray_icon_ram_enabled && !settings.tray_icon_cpu_enabled;
+        let usage = readings.cpu_usage.as_ref();
+        let usage_percent = usage.map(CpuUsage::rounded_percent);
+        let usage_tip = match usage {
+            Some(usage) => format!("CPU load {}%\n{}", usage.rounded_percent(), usage.detail()),
+            None => "CPU load: n/a".to_string(),
+        };
+        apply_tray_icon(
+            hwnd,
+            TRAY_UID_CPU_USAGE,
+            &mut self.cpu_usage,
+            settings.tray_icon_cpu_usage_enabled,
+            || {
+                build_cpu_usage_icon(
+                    usage_percent,
+                    usage_red,
+                    settings.tray_icon_cpu_usage_bg,
+                    settings.tray_icon_cpu_usage_fg,
+                    settings.tray_icon_font_size,
+                    settings.tray_icon_font_weight,
+                )
+            },
+            &usage_tip,
+        );
+
+        // With every icon off the tray would go silent: keep a plain "AT"
+        // badge so the app is still visibly running in the background.
+        let show_fallback = !settings.tray_icon_ram_enabled
+            && !settings.tray_icon_cpu_enabled
+            && !settings.tray_icon_cpu_usage_enabled;
         apply_tray_icon(
             hwnd,
             TRAY_UID_FALLBACK,
@@ -571,6 +661,7 @@ impl TrayIcons {
         for (uid, icon) in [
             (TRAY_UID_RAM, &mut self.ram),
             (TRAY_UID_CPU, &mut self.cpu),
+            (TRAY_UID_CPU_USAGE, &mut self.cpu_usage),
             (TRAY_UID_FALLBACK, &mut self.fallback),
         ] {
             remove_tray_icon(hwnd, uid);
@@ -653,7 +744,7 @@ fn wide(value: &str) -> Vec<u16> {
 
 #[cfg(test)]
 mod tests {
-    use super::build_percentage_icon;
+    use super::{AppSettings, RedIcon, build_cpu_usage_icon, build_percentage_icon, red_icon};
     use windows_sys::Win32::Graphics::Gdi::{
         CreateCompatibleBitmap, CreateCompatibleDC, DeleteDC, DeleteObject, GetDC, GetPixel,
         HGDIOBJ, ReleaseDC, SelectObject,
@@ -677,6 +768,40 @@ mod tests {
             let _ = ReleaseDC(std::ptr::null_mut(), screen);
             px
         }
+    }
+
+    #[test]
+    fn red_goes_to_one_icon_by_priority() {
+        let mut settings = AppSettings {
+            tray_icon_thermal_red: true,
+            ..AppSettings::default()
+        };
+        assert_eq!(red_icon(&settings, false), None);
+        assert_eq!(red_icon(&settings, true), Some(RedIcon::CpuTemp));
+        settings.tray_icon_cpu_enabled = false;
+        assert_eq!(red_icon(&settings, true), Some(RedIcon::CpuUsage));
+        settings.tray_icon_cpu_usage_enabled = false;
+        assert_eq!(red_icon(&settings, true), Some(RedIcon::Ram));
+        settings.tray_icon_ram_enabled = false;
+        assert_eq!(red_icon(&settings, true), None);
+        settings = AppSettings::default();
+        assert!(!settings.tray_icon_thermal_red);
+        assert_eq!(red_icon(&settings, true), None);
+    }
+
+    #[test]
+    fn cpu_usage_icon_uses_its_background() {
+        // COLORREF 0x00BBGGRR: a pure blue background.
+        let icon = build_cpu_usage_icon(Some(37), false, 0x00FF0000, 0x00FFFFFF, 0, 400);
+        let unknown = build_cpu_usage_icon(None, false, 0x00FF0000, 0x00FFFFFF, 0, 400);
+        assert!(!icon.is_null() && !unknown.is_null());
+        let px = corner_pixel(icon);
+        assert!(
+            ((px >> 16) & 0xFF) > 0x80 && (px & 0xFF) < 0x80,
+            "CPU usage icon should be blue, got 0x{px:06X}"
+        );
+        super::destroy_icon(icon);
+        super::destroy_icon(unknown);
     }
 
     #[test]

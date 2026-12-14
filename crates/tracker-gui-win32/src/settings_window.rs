@@ -1,7 +1,8 @@
 //! Modeless settings window with a native tab control:
 //! - "General" tab: autostart, background start, thermal-red icons, refresh
 //!   interval
-//! - "Tray icons" tab: enable/disable the RAM and CPU tray icons, live icon
+//! - "Tray icons" tab: enable/disable the RAM, CPU temperature and CPU usage
+//!   tray icons, live icon
 //!   previews (SS_ICON statics) and background/text color pickers (clickable
 //!   SS_NOTIFY swatches that open the native ChooseColor dialog)
 //!
@@ -35,22 +36,22 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     WS_EX_CONTROLPARENT, WS_EX_DLGMODALFRAME, WS_MINIMIZEBOX, WS_SYSMENU, WS_TABSTOP, WS_VISIBLE,
 };
 
-use crate::app::{AppState, WM_APP_EXIT, refresh_tray_icons, restart_refresh_timer, show_error};
+use crate::app::{AppState, WM_APP_EXIT, refresh_tray_icons, set_refresh_interval, show_error};
 use crate::style;
 use crate::window::{APP_ICON_ID, get_control_text, wide};
 use tracker_core::model::{
-    AppSettings, DEFAULT_TRAY_CPU_BG, DEFAULT_TRAY_CPU_FG, DEFAULT_TRAY_FONT_WEIGHT,
-    DEFAULT_TRAY_ICON_FONT_SIZE, DEFAULT_TRAY_RAM_BG, DEFAULT_TRAY_RAM_FG, ThemePreference,
-    parse_refresh_interval_seconds,
+    AppSettings, CpuUsage, DEFAULT_TRAY_CPU_BG, DEFAULT_TRAY_CPU_FG, DEFAULT_TRAY_CPU_USAGE_BG,
+    DEFAULT_TRAY_CPU_USAGE_FG, DEFAULT_TRAY_FONT_WEIGHT, DEFAULT_TRAY_ICON_FONT_SIZE,
+    DEFAULT_TRAY_RAM_BG, DEFAULT_TRAY_RAM_FG, ThemePreference, parse_refresh_interval_seconds,
 };
 use tracker_platform::restart::{confirm_switch, relaunch};
 use tracker_platform::settings::autostart::set_autostart;
 use tracker_platform::settings::store::save_settings;
-use tracker_platform::tray::{build_cpu_icon, build_ram_icon, destroy_icon};
+use tracker_platform::tray::{build_cpu_icon, build_cpu_usage_icon, build_ram_icon, destroy_icon};
 
 pub const SETTINGS_CLASS: &str = "ActivityTrackerSettingsWindow";
 const CLIENT_WIDTH: i32 = 480;
-const CLIENT_HEIGHT: i32 = 380;
+const CLIENT_HEIGHT: i32 = 440;
 
 // Constants not exposed by windows-sys 0.61 (stable Win32 values).
 const STM_SETIMAGE: u32 = 0x0172;
@@ -79,6 +80,20 @@ const IDC_SWATCH_CPU_FG: i32 = 3108;
 const IDC_BTN_RESTORE: i32 = 3109;
 const IDC_COMBO_FONT_SIZE: i32 = 3110;
 const IDC_COMBO_FONT_WEIGHT: i32 = 3111;
+const IDC_CHK_CPU_USAGE_ENABLED: i32 = 3112;
+const IDC_PREVIEW_CPU_USAGE: i32 = 3113;
+const IDC_SWATCH_CPU_USAGE_BG: i32 = 3114;
+const IDC_SWATCH_CPU_USAGE_FG: i32 = 3115;
+
+/// The color swatches, in the order of [`SettingsData::swatch_brushes`].
+const SWATCHES: [i32; 6] = [
+    IDC_SWATCH_RAM_BG,
+    IDC_SWATCH_RAM_FG,
+    IDC_SWATCH_CPU_BG,
+    IDC_SWATCH_CPU_FG,
+    IDC_SWATCH_CPU_USAGE_BG,
+    IDC_SWATCH_CPU_USAGE_FG,
+];
 
 /// Font size options for the tray icons' text (pixels); 0 = automatic.
 const FONT_SIZE_OPTIONS: [u32; 8] = [0, 14, 15, 16, 17, 18, 19, 20];
@@ -91,14 +106,16 @@ type HICON = windows_sys::Win32::UI::WindowsAndMessaging::HICON;
 /// Per-window state, stored in GWLP_USERDATA.
 struct SettingsData {
     state: *mut AppState,
-    /// Brushes for the four color swatches: ram_bg, ram_fg, cpu_bg, cpu_fg.
-    swatch_brushes: [HBRUSH; 4],
+    /// Brushes for the color swatches, in [`SWATCHES`] order.
+    swatch_brushes: [HBRUSH; 6],
     general_controls: Vec<HWND>,
     icons_controls: Vec<HWND>,
     preview_ram: HWND,
     preview_cpu: HWND,
+    preview_cpu_usage: HWND,
     last_preview_ram: HICON,
     last_preview_cpu: HICON,
+    last_preview_cpu_usage: HICON,
 }
 
 impl SettingsData {
@@ -106,19 +123,39 @@ impl SettingsData {
         let settings = unsafe { &(*state).settings };
         Self {
             state,
-            swatch_brushes: [
-                make_brush(settings.tray_icon_ram_bg),
-                make_brush(settings.tray_icon_ram_fg),
-                make_brush(settings.tray_icon_cpu_bg),
-                make_brush(settings.tray_icon_cpu_fg),
-            ],
+            swatch_brushes: SWATCHES.map(|id| make_brush(swatch_color(settings, id))),
             general_controls: Vec::new(),
             icons_controls: Vec::new(),
             preview_ram: std::ptr::null_mut(),
             preview_cpu: std::ptr::null_mut(),
+            preview_cpu_usage: std::ptr::null_mut(),
             last_preview_ram: std::ptr::null_mut(),
             last_preview_cpu: std::ptr::null_mut(),
+            last_preview_cpu_usage: std::ptr::null_mut(),
         }
+    }
+}
+
+/// The color a swatch shows and edits.
+fn swatch_color(settings: &AppSettings, id: i32) -> u32 {
+    match id {
+        IDC_SWATCH_RAM_BG => settings.tray_icon_ram_bg,
+        IDC_SWATCH_RAM_FG => settings.tray_icon_ram_fg,
+        IDC_SWATCH_CPU_BG => settings.tray_icon_cpu_bg,
+        IDC_SWATCH_CPU_FG => settings.tray_icon_cpu_fg,
+        IDC_SWATCH_CPU_USAGE_BG => settings.tray_icon_cpu_usage_bg,
+        _ => settings.tray_icon_cpu_usage_fg,
+    }
+}
+
+fn set_swatch_color(settings: &mut AppSettings, id: i32, color: u32) {
+    match id {
+        IDC_SWATCH_RAM_BG => settings.tray_icon_ram_bg = color,
+        IDC_SWATCH_RAM_FG => settings.tray_icon_ram_fg = color,
+        IDC_SWATCH_CPU_BG => settings.tray_icon_cpu_bg = color,
+        IDC_SWATCH_CPU_FG => settings.tray_icon_cpu_fg = color,
+        IDC_SWATCH_CPU_USAGE_BG => settings.tray_icon_cpu_usage_bg = color,
+        _ => settings.tray_icon_cpu_usage_fg = color,
     }
 }
 
@@ -236,12 +273,12 @@ unsafe extern "system" fn wnd_proc(
                 {
                     on_checkbox(hwnd, data, id);
                 }
-                IDC_CHK_RAM_ENABLED | IDC_CHK_CPU_ENABLED if notify == BN_CLICKED => {
+                IDC_CHK_RAM_ENABLED | IDC_CHK_CPU_ENABLED | IDC_CHK_CPU_USAGE_ENABLED
+                    if notify == BN_CLICKED =>
+                {
                     on_icon_enabled(hwnd, data, id);
                 }
-                IDC_SWATCH_RAM_BG | IDC_SWATCH_RAM_FG | IDC_SWATCH_CPU_BG | IDC_SWATCH_CPU_FG
-                    if notify == STN_CLICKED =>
-                {
+                _ if SWATCHES.contains(&id) && notify == STN_CLICKED => {
                     on_color(hwnd, data, id);
                 }
                 IDC_CHK_MODERN_UI if notify == BN_CLICKED => on_switch_ui(hwnd, data),
@@ -280,13 +317,8 @@ unsafe extern "system" fn wnd_proc(
             if control.is_null() {
                 return DefWindowProcW(hwnd, msg, wparam, lparam);
             }
-            let index = match GetDlgCtrlID(control) {
-                IDC_SWATCH_RAM_BG => Some(0),
-                IDC_SWATCH_RAM_FG => Some(1),
-                IDC_SWATCH_CPU_BG => Some(2),
-                IDC_SWATCH_CPU_FG => Some(3),
-                _ => None,
-            };
+            let id = GetDlgCtrlID(control);
+            let index = SWATCHES.iter().position(|swatch| *swatch == id);
             if let Some(index) = index {
                 // Opaque background painted with the swatch brush: the color
                 // the user picked fills the whole control.
@@ -320,8 +352,10 @@ unsafe extern "system" fn wnd_proc(
                 if !data.last_preview_ram.is_null() {
                     destroy_icon(data.last_preview_ram);
                 }
-                if !data.last_preview_cpu.is_null() {
-                    destroy_icon(data.last_preview_cpu);
+                for icon in [data.last_preview_cpu, data.last_preview_cpu_usage] {
+                    if !icon.is_null() {
+                        destroy_icon(icon);
+                    }
                 }
                 drop(Box::from_raw(data_ptr));
             }
@@ -487,8 +521,10 @@ fn create_controls(hwnd: HWND, data: &mut SettingsData) {
     // --- Tray icons page ---
     let preview_ram = create_icon_preview(hwnd, IDC_PREVIEW_RAM, 32, 76);
     let preview_cpu = create_icon_preview(hwnd, IDC_PREVIEW_CPU, 32, 148);
+    let preview_cpu_usage = create_icon_preview(hwnd, IDC_PREVIEW_CPU_USAGE, 32, 220);
     data.preview_ram = preview_ram;
     data.preview_cpu = preview_cpu;
+    data.preview_cpu_usage = preview_cpu_usage;
 
     data.icons_controls = vec![
         create_checkbox(
@@ -510,7 +546,7 @@ fn create_controls(hwnd: HWND, data: &mut SettingsData) {
             hwnd,
             hinstance,
             &class_checkbox,
-            "Show CPU icon in the tray",
+            "Show CPU temperature icon in the tray",
             32,
             116,
             280,
@@ -521,20 +557,35 @@ fn create_controls(hwnd: HWND, data: &mut SettingsData) {
         create_swatch(hwnd, IDC_SWATCH_CPU_BG, 172, 150, &class_label),
         create_label(hwnd, hinstance, &class_label, "Text", 228, 152, 40),
         create_swatch(hwnd, IDC_SWATCH_CPU_FG, 274, 150, &class_label),
+        create_checkbox(
+            hwnd,
+            hinstance,
+            &class_checkbox,
+            "Show CPU usage icon in the tray",
+            32,
+            188,
+            280,
+            IDC_CHK_CPU_USAGE_ENABLED,
+        ),
+        preview_cpu_usage,
+        create_label(hwnd, hinstance, &class_label, "Background", 76, 224, 90),
+        create_swatch(hwnd, IDC_SWATCH_CPU_USAGE_BG, 172, 222, &class_label),
+        create_label(hwnd, hinstance, &class_label, "Text", 228, 224, 40),
+        create_swatch(hwnd, IDC_SWATCH_CPU_USAGE_FG, 274, 222, &class_label),
         create_label(
             hwnd,
             hinstance,
             &class_label,
-            "Font size (both icons):",
+            "Font size (all icons):",
             32,
-            196,
+            268,
             180,
         ),
         create_option_combo(
             hwnd,
             hinstance,
             220,
-            194,
+            266,
             IDC_COMBO_FONT_SIZE,
             &font_size_labels(),
         ),
@@ -542,16 +593,16 @@ fn create_controls(hwnd: HWND, data: &mut SettingsData) {
             hwnd,
             hinstance,
             &class_label,
-            "Font weight (both icons):",
+            "Font weight (all icons):",
             32,
-            224,
+            296,
             180,
         ),
         create_option_combo(
             hwnd,
             hinstance,
             220,
-            222,
+            294,
             IDC_COMBO_FONT_WEIGHT,
             &FONT_WEIGHT_OPTIONS
                 .iter()
@@ -564,7 +615,7 @@ fn create_controls(hwnd: HWND, data: &mut SettingsData) {
             &class_checkbox,
             "Restore defaults",
             32,
-            258,
+            330,
             130,
             26,
             IDC_BTN_RESTORE,
@@ -574,8 +625,8 @@ fn create_controls(hwnd: HWND, data: &mut SettingsData) {
             hinstance,
             &class_label,
             "Tip: click a colored square to change its color.",
-            76,
-            296,
+            32,
+            368,
             340,
         ),
     ];
@@ -850,6 +901,11 @@ fn sync_controls(hwnd: HWND, data: &mut SettingsData) {
         IDC_CHK_CPU_ENABLED,
         state.settings.tray_icon_cpu_enabled,
     );
+    set_check(
+        hwnd,
+        IDC_CHK_CPU_USAGE_ENABLED,
+        state.settings.tray_icon_cpu_usage_enabled,
+    );
 
     let index = ThemePreference::ALL
         .iter()
@@ -890,8 +946,7 @@ fn sync_controls(hwnd: HWND, data: &mut SettingsData) {
     }
 
     refresh_brushes(data, &state.settings);
-    update_preview_ram(data);
-    update_preview_cpu(data);
+    update_previews(data);
 }
 
 fn set_check(hwnd: HWND, id: i32, checked: bool) {
@@ -910,15 +965,9 @@ fn is_check(hwnd: HWND, id: i32) -> bool {
 }
 
 fn refresh_brushes(data: &mut SettingsData, settings: &AppSettings) {
-    let colors = [
-        settings.tray_icon_ram_bg,
-        settings.tray_icon_ram_fg,
-        settings.tray_icon_cpu_bg,
-        settings.tray_icon_cpu_fg,
-    ];
-    for (index, color) in colors.iter().enumerate() {
+    for (index, id) in SWATCHES.iter().enumerate() {
         let old = data.swatch_brushes[index];
-        let new = make_brush(*color);
+        let new = make_brush(swatch_color(settings, *id));
         if !new.is_null() {
             data.swatch_brushes[index] = new;
         }
@@ -930,10 +979,16 @@ fn refresh_brushes(data: &mut SettingsData, settings: &AppSettings) {
     }
 }
 
+fn update_previews(data: &mut SettingsData) {
+    update_preview_ram(data);
+    update_preview_cpu(data);
+    update_preview_cpu_usage(data);
+}
+
 fn update_preview_ram(data: &mut SettingsData) {
     let state = unsafe { &*data.state };
     let icon = build_ram_icon(
-        state.current_ram_percent,
+        state.readings.ram_percent,
         false,
         state.settings.tray_icon_ram_bg,
         state.settings.tray_icon_ram_fg,
@@ -947,7 +1002,7 @@ fn update_preview_ram(data: &mut SettingsData) {
 
 fn update_preview_cpu(data: &mut SettingsData) {
     let state = unsafe { &*data.state };
-    let temp = state.cpu_monitor.status().avg_temp_c.map(|t| t as u32);
+    let temp = state.readings.thermal.avg_temp_c.map(|t| t as u32);
     let icon = build_cpu_icon(
         temp,
         false,
@@ -958,6 +1013,30 @@ fn update_preview_cpu(data: &mut SettingsData) {
     );
     if !icon.is_null() {
         set_preview(&mut data.last_preview_cpu, data.preview_cpu, icon);
+    }
+}
+
+fn update_preview_cpu_usage(data: &mut SettingsData) {
+    let state = unsafe { &*data.state };
+    let load = state
+        .readings
+        .cpu_usage
+        .as_ref()
+        .map(CpuUsage::rounded_percent);
+    let icon = build_cpu_usage_icon(
+        load,
+        false,
+        state.settings.tray_icon_cpu_usage_bg,
+        state.settings.tray_icon_cpu_usage_fg,
+        state.settings.tray_icon_font_size,
+        state.settings.tray_icon_font_weight,
+    );
+    if !icon.is_null() {
+        set_preview(
+            &mut data.last_preview_cpu_usage,
+            data.preview_cpu_usage,
+            icon,
+        );
     }
 }
 
@@ -1047,12 +1126,11 @@ The new interface is used from the next start."
 
 fn on_icon_enabled(hwnd: HWND, data: &mut SettingsData, id: i32) {
     let state = unsafe { &mut *data.state };
-    if id == IDC_CHK_RAM_ENABLED {
-        state.settings.tray_icon_ram_enabled = is_check(hwnd, IDC_CHK_RAM_ENABLED);
-        update_preview_ram(data);
-    } else {
-        state.settings.tray_icon_cpu_enabled = is_check(hwnd, IDC_CHK_CPU_ENABLED);
-        update_preview_cpu(data);
+    let checked = is_check(hwnd, id);
+    match id {
+        IDC_CHK_RAM_ENABLED => state.settings.tray_icon_ram_enabled = checked,
+        IDC_CHK_CPU_ENABLED => state.settings.tray_icon_cpu_enabled = checked,
+        _ => state.settings.tray_icon_cpu_usage_enabled = checked,
     }
 
     if let Err(err) = save_settings(&state.settings) {
@@ -1065,23 +1143,13 @@ fn on_icon_enabled(hwnd: HWND, data: &mut SettingsData, id: i32) {
 
 fn on_color(hwnd: HWND, data: &mut SettingsData, id: i32) {
     let state = unsafe { &mut *data.state };
-    let current = match id {
-        IDC_SWATCH_RAM_BG => state.settings.tray_icon_ram_bg,
-        IDC_SWATCH_RAM_FG => state.settings.tray_icon_ram_fg,
-        IDC_SWATCH_CPU_BG => state.settings.tray_icon_cpu_bg,
-        _ => state.settings.tray_icon_cpu_fg,
-    };
+    let current = swatch_color(&state.settings, id);
 
     let Some(color) = choose_color(hwnd, current) else {
         return; // dialog cancelled
     };
 
-    match id {
-        IDC_SWATCH_RAM_BG => state.settings.tray_icon_ram_bg = color,
-        IDC_SWATCH_RAM_FG => state.settings.tray_icon_ram_fg = color,
-        IDC_SWATCH_CPU_BG => state.settings.tray_icon_cpu_bg = color,
-        _ => state.settings.tray_icon_cpu_fg = color,
-    }
+    set_swatch_color(&mut state.settings, id, color);
 
     if let Err(err) = save_settings(&state.settings) {
         show_error(hwnd, &format!("Could not save settings: {err}"));
@@ -1089,10 +1157,10 @@ fn on_color(hwnd: HWND, data: &mut SettingsData, id: i32) {
     }
 
     refresh_brushes(data, &state.settings);
-    if id == IDC_SWATCH_RAM_BG || id == IDC_SWATCH_RAM_FG {
-        update_preview_ram(data);
-    } else {
-        update_preview_cpu(data);
+    match id {
+        IDC_SWATCH_RAM_BG | IDC_SWATCH_RAM_FG => update_preview_ram(data),
+        IDC_SWATCH_CPU_BG | IDC_SWATCH_CPU_FG => update_preview_cpu(data),
+        _ => update_preview_cpu_usage(data),
     }
     refresh_tray_icons(main_hwnd(hwnd), state);
 }
@@ -1123,8 +1191,7 @@ fn on_font_size(hwnd: HWND, data: &mut SettingsData) {
         return;
     }
 
-    update_preview_ram(data);
-    update_preview_cpu(data);
+    update_previews(data);
     refresh_tray_icons(main_hwnd(hwnd), state);
 }
 
@@ -1141,8 +1208,7 @@ fn on_font_weight(hwnd: HWND, data: &mut SettingsData) {
         return;
     }
 
-    update_preview_ram(data);
-    update_preview_cpu(data);
+    update_previews(data);
     refresh_tray_icons(main_hwnd(hwnd), state);
 }
 
@@ -1157,7 +1223,7 @@ fn on_apply(hwnd: HWND, data: &mut SettingsData) {
         return;
     }
 
-    restart_refresh_timer(main_hwnd(hwnd), state.settings.refresh_interval_seconds);
+    set_refresh_interval(state, state.settings.refresh_interval_seconds);
 }
 
 fn on_restore_defaults(hwnd: HWND, data: &mut SettingsData) {
@@ -1169,6 +1235,9 @@ fn on_restore_defaults(hwnd: HWND, data: &mut SettingsData) {
     s.tray_icon_ram_fg = DEFAULT_TRAY_RAM_FG;
     s.tray_icon_cpu_bg = DEFAULT_TRAY_CPU_BG;
     s.tray_icon_cpu_fg = DEFAULT_TRAY_CPU_FG;
+    s.tray_icon_cpu_usage_enabled = true;
+    s.tray_icon_cpu_usage_bg = DEFAULT_TRAY_CPU_USAGE_BG;
+    s.tray_icon_cpu_usage_fg = DEFAULT_TRAY_CPU_USAGE_FG;
     s.tray_icon_font_size = DEFAULT_TRAY_ICON_FONT_SIZE;
     s.tray_icon_font_weight = DEFAULT_TRAY_FONT_WEIGHT;
     s.tray_icon_thermal_red = false;

@@ -32,6 +32,9 @@ fn settings_roundtrip_uses_appdata_location() {
         tray_icon_ram_fg: DEFAULT_TRAY_RAM_FG,
         tray_icon_cpu_bg: DEFAULT_TRAY_CPU_BG,
         tray_icon_cpu_fg: DEFAULT_TRAY_CPU_FG,
+        tray_icon_cpu_usage_enabled: false,
+        tray_icon_cpu_usage_bg: 0x00123456,
+        tray_icon_cpu_usage_fg: 0x00654321,
         tray_icon_font_size: 0,
         tray_icon_font_weight: DEFAULT_TRAY_FONT_WEIGHT,
         modern_ui: false,
@@ -52,6 +55,9 @@ fn settings_roundtrip_uses_appdata_location() {
     assert!(loaded.show_tray_tooltip);
     assert!(!loaded.modern_ui);
     assert_eq!(loaded.theme, ThemePreference::Dark);
+    assert!(!loaded.tray_icon_cpu_usage_enabled);
+    assert_eq!(loaded.tray_icon_cpu_usage_bg, 0x00123456);
+    assert_eq!(loaded.tray_icon_cpu_usage_fg, 0x00654321);
 }
 
 #[test]

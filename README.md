@@ -1,7 +1,7 @@
 # Activity Tracker (Rust)
 
-Monitor total RAM usage, average CPU core temperature and per-core thermal
-throttling (HWiNFO-style) from the system tray.
+Monitor total RAM usage, total CPU load, average CPU core temperature and
+per-core thermal throttling (HWiNFO-style) from the system tray.
 
 The window is GPU-rendered with [GPUI](https://www.gpui.rs) (Zed's UI
 framework, via [gpui-kit](https://github.com/longbridge/gpui-kit)): native
@@ -58,7 +58,7 @@ Code layout (Cargo workspace):
 | Crate | Contents |
 |---|---|
 | `crates/tracker-core` | model, process rows, list state (search/sort/groups): no OS, no GUI |
-| `crates/tracker-platform` | Windows: monitors, MSR driver access, sampler thread, settings, autostart, elevation, tray |
+| `crates/tracker-platform` | Windows: monitors, MSR driver access, sampler (one tokio task per reading), settings, autostart, elevation, tray |
 | `crates/tracker-gui-gpui` | the GPUI frontend (default) |
 | `crates/tracker-gui-win32` | the legacy Win32 frontend (fallback) |
 | root package | `main.rs`: elevation, frontend selection |
@@ -93,6 +93,19 @@ The choice is saved in `%APPDATA%\ActivityTracker\settings.json` as
 files without `theme` keep following the system. To edit the JSON manually,
 close the app first and restart it afterwards. Tray icon colors remain
 independently configurable.
+
+**CPU load.** The "CPU load" card / header label and tray icon show the busy
+share of the whole CPU over the last refresh interval: the per-core loads
+summed and weighted, so 100% means every logical core saturated and 50% half
+the total capacity in use (all cores at 50%, or half of them at 100%). It is
+the `% Processor Time` counter of Performance Monitor, the same figure Task
+Manager shows since its 2025 "standard metrics" update; older Task Manager
+builds showed the frequency-scaled `% Processor Utility` instead (now the
+optional "CPU Utility" column), which reads higher while boosting. Each
+tray icon (RAM, CPU temperature, CPU load) can be turned on or off and given
+its own colors in Settings; the CPU load icon is on by default, dark blue.
+Every refresh runs each reading (temperatures, CPU load, memory, process
+list) as its own tokio task, so a slow one never holds up the others.
 
 Closing or minimizing the window sends the app to the tray. The GPUI window
 is actually closed then and recreated on the next double-click.

@@ -18,6 +18,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 
 pub const IDC_HEADER_RAM: i32 = 2001;
 pub const IDC_HEADER_CPU_TEMP: i32 = 2013;
+pub const IDC_HEADER_CPU_LOAD: i32 = 2015;
 pub const IDC_HEADER_CPU_THROTTLE: i32 = 2011;
 pub const IDC_SETTINGS_BUTTON: i32 = 2014;
 pub const IDC_SEARCH: i32 = 2002;
@@ -27,6 +28,8 @@ pub const IDC_PROCESS_LIST: i32 = 2005;
 pub const IDC_TERMINATE_PROCESS: i32 = 2010;
 
 pub const MAIN_CLASS: &str = "ActivityTrackerMainWindow";
+/// Static control style: cut text that does not fit with "...".
+const SS_ENDELLIPSIS: u32 = 0x4000;
 /// Application icon embedded by the executable's build.rs.
 pub const APP_ICON_ID: *const u16 = 1 as _;
 
@@ -87,29 +90,41 @@ pub fn create_controls(hwnd: HWND, hinstance: HINSTANCE) {
             "RAM used: 0%",
             20,
             18,
-            170,
+            135,
             24,
             IDC_HEADER_RAM,
+        );
+        // Total CPU load, all logical processors together.
+        create_label(
+            hwnd,
+            hinstance,
+            "CPU load: n/a",
+            160,
+            18,
+            135,
+            24,
+            IDC_HEADER_CPU_LOAD,
         );
         // Average per-core temperature; "n/a" while the PawnIO driver is missing.
         create_label(
             hwnd,
             hinstance,
             "CPU avg: n/a",
-            200,
+            300,
             18,
-            170,
+            140,
             24,
             IDC_HEADER_CPU_TEMP,
         );
-        // Red "T" next to the CPU temperature, shown only while thermal-throttling.
+        // Throttling reasons in red next to the CPU temperature, shown only
+        // while thermal-throttling (ellipsized when they do not fit).
         create_label(
             hwnd,
             hinstance,
             "",
-            380,
+            445,
             18,
-            195,
+            130,
             24,
             IDC_HEADER_CPU_THROTTLE,
         );
@@ -192,7 +207,12 @@ pub fn create_controls(hwnd: HWND, hinstance: HINSTANCE) {
         add_listview_columns(list);
 
         style::set_font_on_children(hwnd, style::ui_font());
-        for id in [IDC_HEADER_RAM, IDC_HEADER_CPU_TEMP, IDC_HEADER_CPU_THROTTLE] {
+        for id in [
+            IDC_HEADER_RAM,
+            IDC_HEADER_CPU_LOAD,
+            IDC_HEADER_CPU_TEMP,
+            IDC_HEADER_CPU_THROTTLE,
+        ] {
             style::set_font(
                 windows_sys::Win32::UI::WindowsAndMessaging::GetDlgItem(hwnd, id),
                 style::header_font(),
@@ -218,7 +238,7 @@ fn create_label(
             0,
             wide("STATIC").as_ptr(),
             wide(text).as_ptr(),
-            WS_CHILD | WS_VISIBLE,
+            WS_CHILD | WS_VISIBLE | SS_ENDELLIPSIS,
             x,
             y,
             w,

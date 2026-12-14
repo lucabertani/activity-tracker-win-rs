@@ -18,8 +18,8 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 };
 
 use crate::error::{AppError, AppResult};
-use crate::model::{AppSettings, ThermalStatus};
-use crate::tray::{TrayIcons, WM_TRAYICON};
+use crate::model::AppSettings;
+use crate::tray::{TrayIcons, TrayReadings, WM_TRAYICON};
 use crate::tray_menu::{CMD_EXIT_APP, CMD_OPEN_WINDOW, show_tray_context_menu};
 
 const CLASS_NAME: &str = "ActivityTrackerTrayHost";
@@ -37,8 +37,7 @@ pub enum TrayEvent {
 #[derive(Clone, Default)]
 struct TrayContent {
     settings: AppSettings,
-    ram_percent: u32,
-    thermal: ThermalStatus,
+    readings: TrayReadings,
 }
 
 struct HostState {
@@ -105,12 +104,11 @@ impl TrayHost {
     }
 
     /// Redraws the icons with the given settings and readings.
-    pub fn update(&self, settings: &AppSettings, ram_percent: u32, thermal: &ThermalStatus) {
+    pub fn update(&self, settings: &AppSettings, readings: &TrayReadings) {
         if let Ok(mut content) = self.content.lock() {
             *content = Some(TrayContent {
                 settings: settings.clone(),
-                ram_percent,
-                thermal: thermal.clone(),
+                readings: readings.clone(),
             });
         }
         unsafe {
@@ -176,12 +174,9 @@ fn host_state(hwnd: HWND) -> Option<&'static mut HostState> {
 fn refresh_icons(hwnd: HWND, state: &mut HostState) {
     let content = state.content.lock().ok().and_then(|c| c.clone());
     if let Some(content) = content {
-        state.icons.apply(
-            hwnd,
-            &content.settings,
-            content.ram_percent,
-            &content.thermal,
-        );
+        state
+            .icons
+            .apply(hwnd, &content.settings, &content.readings);
     }
 }
 
