@@ -84,7 +84,7 @@ dependencies = [
 
 [[package]]
 name = "activity-tracker-win-rs"
-version = "0.1.0"
+version = "0.6.0"
 dependencies = [
  "tempfile",
  "tracker-core",
@@ -6535,7 +6535,7 @@ checksum = "35ce68ad442924d0ecb5b35745e9f6c4acff2825ebb76cfccafacef9eed5315f"
 
 [[package]]
 name = "tracker-core"
-version = "0.1.0"
+version = "0.6.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -6544,7 +6544,7 @@ dependencies = [
 
 [[package]]
 name = "tracker-gui-gpui"
-version = "0.1.0"
+version = "0.6.0"
 dependencies = [
  "gpui-kit",
  "image",
@@ -6555,7 +6555,7 @@ dependencies = [
 
 [[package]]
 name = "tracker-gui-win32"
-version = "0.1.0"
+version = "0.6.0"
 dependencies = [
  "tracker-core",
  "tracker-platform",
@@ -6565,7 +6565,7 @@ dependencies = [
 
 [[package]]
 name = "tracker-platform"
-version = "0.1.0"
+version = "0.6.0"
 dependencies = [
  "serde_json",
  "tokio",
