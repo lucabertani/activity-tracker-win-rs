@@ -14,7 +14,8 @@ tracker-platform = { path = "crates/tracker-platform" }
 tracker-gui-win32 = { path = "crates/tracker-gui-win32" }
 tracker-gui-gpui = { path = "crates/tracker-gui-gpui" }
 serde = { version = "1", features = ["derive"] }
-serde_json = "1"
+# >= 1.0.157: RUSTSEC-2026-0649, -0650, -0659.
+serde_json = "1.0.157"
 thiserror = "2"
 winreg = "0.55"
 tempfile = "3"
