@@ -4,13 +4,8 @@ on:
   push:
     branches: [main]
   pull_request:
+  # Manual runs also publish a release, versioned from Cargo.toml.
   workflow_dispatch:
-    inputs:
-      version:
-        description: "Release version (e.g. 0.1.0)"
-        required: true
-        default: "0.1.0"
-        type: string
 
 permissions:
   contents: write
@@ -72,8 +67,9 @@ jobs:
           name: ${{ matrix.artifact-name }}
           path: target/x86_64-pc-windows-msvc/release/${{ matrix.exe-name }}
 
-  # Releases are created only on manual runs, where the version input
-  # exists: title "activity tracker v<version>", tag "v<version>".
+  # Releases are created only on manual runs: title "activity tracker
+  # v<version>", tag "v<version>", where <version> is the workspace version
+  # in Cargo.toml ([workspace.package]).
   # Each variant (full and light) is attached as a zip containing the
   # executable plus the driver/ folder, so users can install the MSR
   # driver without cloning the repo. Zipping makes downloads smaller.
@@ -84,6 +80,17 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@v4
+
+      - name: Read version from Cargo.toml
+        id: version
+        shell: pwsh
+        run: |
+          $toml = Get-Content Cargo.toml -Raw
+          $pattern = '(?ms)^\[workspace\.package\][^\[]*?^version\s*=\s*"([^"]+)"'
+          if ($toml -notmatch $pattern) {
+            throw 'No version in [workspace.package] of Cargo.toml'
+          }
+          "version=$($Matches[1])" >> $env:GITHUB_OUTPUT
 
       - name: Download executables
         uses: actions/download-artifact@v4
@@ -113,8 +120,8 @@ jobs:
       - name: Create GitHub release
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: v${{ github.event.inputs.version }}
-          name: "activity tracker v${{ github.event.inputs.version }}"
+          tag_name: v${{ steps.version.outputs.version }}
+          name: "activity tracker v${{ steps.version.outputs.version }}"
           files: |
             dist/activity-tracker-win-rs-windows-x64.zip
             dist/activity-tracker-win-rs-light-windows-x64.zip
